@@ -1,0 +1,10 @@
+# build output
+out/
+build/
+Build/
+DerivedData/
+.DS_Store
+xcuserdata/
+*.xcuserstate
+*.log
+PKG/statusbarapp/RTLWiFiBar.zip

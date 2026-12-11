@@ -1,0 +1,58 @@
+name: RTL8821AU isolated experiment
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Single experimental variant
+        type: choice
+        required: true
+        default: E02
+        options: [E02, E01, E03, E04, E00]
+      build_iperf:
+        description: Also build offline Intel iperf3
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      VARIANT: ${{ inputs.variant }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build kext only, with SDK already on runner
+        shell: bash
+        run: bash Build-Variant.command "$VARIANT" < /dev/null
+      - name: Build LAN test utility
+        if: ${{ inputs.build_iperf }}
+        shell: bash
+        run: bash Build-iperf3.command < /dev/null
+      - name: Stage binaries, logs, licenses and source identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir Artifacts
+          KEXT=$(find Builds -type d -path '*/products/Release/macOS-RTL-WIFI.kext')
+          test "$(printf '%s\n' "$KEXT" | wc -l | tr -d ' ')" = 1
+          test -f "$KEXT/Contents/Info.plist"
+          ditto "$KEXT" Artifacts/macOS-RTL-WIFI.kext
+          WORK=${KEXT%/products/Release/macOS-RTL-WIFI.kext}
+          cp "$WORK/receipt.txt" Artifacts/kext-receipt.txt
+          cp "$WORK/build.log" Artifacts/kext-build.log
+          cp Source/LICENSE Source/THIRD-PARTY-NOTICES.md Source/LICENSE-GPL-2.0.txt Artifacts/
+          cp PREPARATION.json Source-SHA256.json Artifacts/
+          cp "Patches/$VARIANT.patch" Artifacts/
+          if test -f iperf3; then
+            cp iperf3 iperf-3.22.1.tar.gz Artifacts/
+          fi
+          (cd Artifacts && find . -type f ! -name SHA256SUMS.txt -exec shasum -a 256 {} \;) > Artifacts/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: RTL8821AU-${{ inputs.variant }}-${{ github.sha }}
+          path: Artifacts/
+          retention-days: 14
+          if-no-files-found: error

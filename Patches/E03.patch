@@ -1,0 +1,78 @@
+--- a/Driver/Info.plist
++++ b/Driver/Info.plist
+@@ -13,9 +13,9 @@
+         <key>CFBundlePackageType</key>
+         <string>KEXT</string>
+         <key>CFBundleShortVersionString</key>
+-        <string>1.1.3</string>
++        <string>1.1.33</string>
+         <key>CFBundleVersion</key>
+-        <string>1.1.3</string>
++        <string>1.1.33</string>
+         <key>IOKitPersonalities</key>
+         <dict>
+                 <key>RTL8188EU-056e-4008</key>
+--- a/Driver/RTWUSBController.hpp
++++ b/Driver/RTWUSBController.hpp
+@@ -214,6 +214,9 @@
+     rtw_packet_error decodeUSBFrame(rtw_rx_iterator *, rtw_8192eu_rx_frame *, uint8_t *) const;
+     struct RXDiagnostics {
+         uint64_t aggregates = 0, bytes = 0, aggregateErrors = 0, c2h = 0;
++        /* Experimental numeric telemetry, before rate admission. */
++        uint64_t auRateRejects = 0, auWidthRejects = 0;
++        uint8_t auLastRejectedRate = 255, auLastRejectedBW = 255;
+         /* Nonempty successful reads; error length refers to structural preflight. */
+         uint64_t lastReadBytes = 0, maxReadBytes = 0, lastAggregateErrorReadBytes = 0;
+         /* Reason of failed aggregate preflight; no packet data exposed. */
+--- a/Driver/RTWUSBController.cpp
++++ b/Driver/RTWUSBController.cpp
+@@ -1400,6 +1400,14 @@
+     while(decodeUSBFrame(&iterator,&frame,&reportType)==RTW_PACKETS_OK){
+         const auto&p=frame.payload;
+         if(reportType){++rxDiag_.c2h;if(reportType==7)handle8723C2H(p.mpdu,p.mpdu_length);else if(reportType==6)handle88C2H(p.mpdu,p.mpdu_length);else if(reportType==5){if(is8192FUFamily())handle8192FUC2H(p.mpdu,p.mpdu_length);else if(is8710BUFamily())handle8710BUC2H(p.mpdu,p.mpdu_length);else handle8812C2H(p.mpdu,p.mpdu_length);}else if(reportType==4)handle8814C2H(p.mpdu,p.mpdu_length);else if(reportType==1)handleTxReport(p.mpdu,p.mpdu_length);continue;}
++        /* Observe the existing rejection; do not relax validation. */
++        if(is8812Family()&&!accepts8812ReceiveRate(p)){
++            ++rxDiag_.auRateRejects;
++            rxDiag_.auLastRejectedRate=p.rate_index;
++            rxDiag_.auLastRejectedBW=p.bandwidth_code;
++            if(p.rate_index>=12&&p.bandwidth_code<=2&&
++               (20U<<p.bandwidth_code)>auOperating_.width_mhz)++rxDiag_.auWidthRejects;
++        }
+         uint64_t*drop=nullptr;
+         if((is8723Family()&&(p.rate_index>=20||(p.rate_index>=12&&(!uses8723FirmwareRate()||!(r23Rates_.mask&0xff000U)||p.bandwidth_code))))||(is8710BUFamily()&&!accepts8710BUReceiveRate(p))||(is8192FUFamily()&&!accepts8192FUReceiveRate(p))||(family_==RTW_WIFI_RTL8192DU&&p.rate_index>=12U+8U*core_.nrxchains)||(is8812Family()&&!accepts8812ReceiveRate(p))||(is88Family()&&p.rate_index>=12U+8U*core_.nrxchains)||(family_==RTW_WIFI_RTL8188EU&&p.rate_index>=12U+8U*core_.nrxchains)||(family_==RTW_WIFI_RTL8814AU&&p.rate_index>27)||
+            (family_!=RTW_WIFI_RTL8192EU&&family_!=RTW_WIFI_RTL8188EU&&family_!=RTW_WIFI_RTL8814AU&&!is88Family()&&!is8812Family()&&family_!=RTW_WIFI_RTL8192DU&&family_!=RTW_WIFI_RTL8192FU&&family_!=RTW_WIFI_RTL8710BU&&family_!=RTW_WIFI_RTL8723BU&&p.rate_index>=12))drop=&rxDiag_.invalidFrameDrops;
+@@ -2169,6 +2177,23 @@
+     publish("RTWDiagTXQueueDrops",txQueueDrops_);
+     publish("RTWDiagTXUSBTransferErrors",txUSBTransferErrors_);
+     publish("RTWDiagTXLinkDrops",txLinkDrops_);
++    publish("RTWDiagPerfVariant",3);
++    publish("RTWDiagPerfRXCapacity",rtw_usb_rx_capacity(family_));
++    publish("RTWDiagPerfAURateRejects",rxDiag_.auRateRejects);
++    publish("RTWDiagPerfAUWidthRejects",rxDiag_.auWidthRejects);
++    publish("RTWDiagPerfAULastRejectedRate",rxDiag_.auLastRejectedRate);
++    publish("RTWDiagPerfAULastRejectedBW",rxDiag_.auLastRejectedBW);
++    if(is8812Family()){
++        rtw_r12au_phy_status phy{};
++        if(auPHY_)rtw_r12au_phy_get_status(auPHY_,&phy);
++        publish("RTWDiagPerfAUIQKTXMask",phy.tx_iqk_mask);
++        publish("RTWDiagPerfAUIQKRXMask",phy.rx_iqk_mask);
++        publish("RTWDiagPerfAUCalibrated",phy.calibrated);
++        publish("RTWDiagPerfAURFPaths",phy.rf_paths);
++        publish("RTWDiagPerfAURadioWidth",phy.width_mhz);
++        publish("RTWDiagPerfAUAdvertisedHTCaps",core_.sc_ic.ic_htcaps);
++        publish("RTWDiagPerfAUVHTSupported",auVHTSupported_);
++    }
+     publish("RTWDiagRXAggregates",rxDiag_.aggregates);
+     publish("RTWDiagRXBytes",rxDiag_.bytes);
+     publish("RTWDiagRXLastReadBytes",rxDiag_.lastReadBytes);
+--- a/Driver/RTW8812Backend.inc
++++ b/Driver/RTW8812Backend.inc
+@@ -556,7 +556,7 @@
+     if(rtw_tx_total_transfer_size_for_descriptor(40,length,txMPS_[pipe],&total)!=RTW_PACKETS_OK||total>TXCapacity){mbuf_freem(packet);return EINVAL;}
+     auto*t=&transfers_[index];auto*bytes=static_cast<uint8_t*>(t->memory->getBytesNoCopy());bzero(bytes,total);memcpy(bytes,descriptor,40);
+     if(mbuf_copydata(packet,0,length,bytes+40)){mbuf_freem(packet);return EINVAL;}mbuf_freem(packet);
+-    int error=submit(index,txPipes_[pipe],(uint32_t)total);if(!error){if(auCoex_){if(auCoexTxFrames_!=UINT32_MAX)++auCoexTxFrames_;if(data&&!multicast&&UINT64_MAX-auCoexTxBytes_>=length)auCoexTxBytes_+=length;}if(options.rate>=12)++txHTPackets_;if(options.ampdu)++txAMPDUPackets_;ieee80211_release_node(&ic,node);}return error;
++    int error=submit(index,txPipes_[pipe],(uint32_t)total);if(!error){if(auCoex_){if(auCoexTxFrames_!=UINT32_MAX)++auCoexTxFrames_;if(data&&!multicast&&UINT64_MAX-auCoexTxBytes_>=length)auCoexTxBytes_+=length;}if(options.rate>=12)++txHTPackets_;if(options.ampdu){++txAMPDUPackets_;auto&ba=node->ni_tx_ba[tid];if(ba.ba_timeout_val)timeout_add_usec(&ba.ba_to,ba.ba_timeout_val);}ieee80211_release_node(&ic,node);}return error;
+ }
+ void RTWUSBController::watchdog8812(_ifnet*ifp)
+ {

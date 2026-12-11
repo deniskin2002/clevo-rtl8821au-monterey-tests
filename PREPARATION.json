@@ -1,0 +1,14 @@
+{
+  "source_commit": "d7503dff0118deae7499279972c52292bdb7951e",
+  "source_files": 817,
+  "variants": {
+    "E00": "Telemetry baseline 1.1.30",
+    "E01": "RX32K 1.1.31",
+    "E02": "Consistent HT20 1.1.32",
+    "E03": "TX BA timeout refresh 1.1.33",
+    "E04": "E01+E02+E03 1.1.34"
+  },
+  "kernel_builds_completed": false,
+  "hardware_tests_completed": false,
+  "physical_efi_modified": false
+}

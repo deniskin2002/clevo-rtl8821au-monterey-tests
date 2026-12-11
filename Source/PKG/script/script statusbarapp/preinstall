@@ -1,0 +1,9 @@
+#!/bin/sh
+# By chris1111 - preinstall for RTLWiFiBar
+#
+
+. /etc/rc.common
+
+echo "PreInstall_UI.command"
+killall -c RTLWiFiBar 2>/dev/null
+echo "PreInstall_UI Complete."

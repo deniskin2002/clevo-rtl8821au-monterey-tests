@@ -1,0 +1,8 @@
+Builds/
+Artifacts/
+EFI*/
+Results/
+Backup/
+*.log
+iperf3
+.DS_Store

@@ -1,0 +1,262 @@
+# Builds the x86_64 kext and the full OC/Clover installer on every push
+# (and on demand) on a macOS runner, then publishes the GitHub
+# release (tag = kext version, read from the built kext) with ONE asset:
+#
+#   Release.zip  containing
+#     - macOS-RTL-WIFI.kext
+#     - RTLWiFiBar.app   (the menu bar app, also installed by the pkg)
+#     - Wireless USB macOS-RTL-WIFI.pkg
+#     - Install_RealMac.command (real Intel Macs without OpenCore or Clover)
+#     - Support Donate.html
+#     - THIRD-PARTY-NOTICES.md and LICENSE-GPL-2.0.txt (license notices)
+#
+# Only one release is kept: every previous release (and its tag) is deleted
+# before the new one is created.
+#
+# The runner is pinned to macos-15 on purpose: the kext is Intel-only
+# (ARCHS=x86_64 is pinned in the Xcode project, so an Apple silicon runner
+# cross-builds it correctly), and the image toolchain is stable.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Kext + installer (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Show the toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-path
+          git --version
+
+      - name: Build the kext and the installer package
+        shell: bash
+        run: |
+          set -euo pipefail
+          # One command builds the x86_64 kext, assembles the pkg with
+          # pkgbuild/pkgutil and stages Support Donate.html next to it
+          # (Build/Release/).
+          bash ./Create_Build.tool 2>&1 | tee "${RUNNER_TEMP}/create-build.log"
+
+      - name: Validate the build products
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # --- kext: binary present, ad-hoc signature valid, renamed bundle id ---
+          KEXT="Build/Release/macOS-RTL-WIFI.kext"
+          test -d "${KEXT}"
+          test -s "${KEXT}/Contents/MacOS/macOS-RTL-WIFI"
+          codesign --verify --strict "${KEXT}"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            "${KEXT}/Contents/Info.plist")"
+          [[ "${BUNDLE_ID}" == "com.rtlwifi.macos.driver" ]] || {
+            echo "Wrong bundle id: ${BUNDLE_ID}" >&2
+            exit 1
+          }
+
+          # --- menu bar app: Create_Build.tool builds it into Build/Release ---
+          APP="Build/Release/RTLWiFiBar.app"
+          test -d "${APP}"
+          test -s "${APP}/Contents/MacOS/RTLWiFiBar"
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            "${APP}/Contents/Info.plist")"
+          [[ "${APP_ID}" == "com.rtlwifi.RTLWiFiBar" ]] || {
+            echo "Wrong app bundle id: ${APP_ID}" >&2
+            exit 1
+          }
+          # UI translations must be inside the bundle (16 languages).
+          LPROJ_COUNT="$(find "${APP}/Contents/Resources" -maxdepth 1 -name '*.lproj' | wc -l | tr -d ' ')"
+          [[ "${LPROJ_COUNT}" -ge 16 ]] || {
+            echo "Expected at least 16 .lproj folders in the app, found ${LPROJ_COUNT}" >&2
+            exit 1
+          }
+          codesign --verify --strict "${APP}" || \
+            echo "::warning::RTLWiFiBar.app has no valid (ad-hoc) signature"
+
+          # --- installer package ---
+          PKG="Build/Release/Wireless USB macOS-RTL-WIFI.pkg"
+          test -s "${PKG}"
+
+          # --- real Mac installer: copied from tools/ and executable ---
+          test -x "Build/Release/Install_RealMac.command"
+
+          # --- donation page: must carry the PayPal donation infos ---
+          HTML="Build/Release/Support Donate.html"
+          test -s "${HTML}"
+          grep -q "leblond1111@gmail.com" "${HTML}" || {
+            echo "Support Donate.html is missing the PayPal donation infos" >&2
+            exit 1
+          }
+
+      - name: Package Release.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/stage"
+          RELEASE="${RUNNER_TEMP}/release"
+          rm -rf "${STAGE}" "${RELEASE}"
+          mkdir -p "${STAGE}" "${RELEASE}"
+
+          ditto "Build/Release/macOS-RTL-WIFI.kext"            "${STAGE}/macOS-RTL-WIFI.kext"
+          ditto "Build/Release/RTLWiFiBar.app"                 "${STAGE}/RTLWiFiBar.app"
+          ditto "Build/Release/Wireless USB macOS-RTL-WIFI.pkg" "${STAGE}/Wireless USB macOS-RTL-WIFI.pkg"
+          ditto "Build/Release/Install_RealMac.command"         "${STAGE}/Install_RealMac.command"
+          ditto "Build/Release/Support Donate.html"             "${STAGE}/Support Donate.html"
+          # License notices that must accompany the distribution (Realtek
+          # firmware licenses, OpenBSD/BSD/ISC notices, GPL-2.0)
+          ditto "THIRD-PARTY-NOTICES.md"                        "${STAGE}/THIRD-PARTY-NOTICES.md"
+          ditto "LICENSE-GPL-2.0.txt"                           "${STAGE}/LICENSE-GPL-2.0.txt"
+
+          # Archive the staging directory as one source, with its contents at
+          # the zip root.
+          cd "${STAGE}"
+          ditto -c -k --sequesterRsrc . "${RELEASE}/Release.zip"
+
+          # Roundtrip: unzip and verify everything made it in intact.
+          CHECK="${RUNNER_TEMP}/zipcheck"
+          rm -rf "${CHECK}"
+          mkdir -p "${CHECK}"
+          ditto -x -k "${RELEASE}/Release.zip" "${CHECK}"
+          test -d "${CHECK}/macOS-RTL-WIFI.kext"
+          test -s "${CHECK}/macOS-RTL-WIFI.kext/Contents/MacOS/macOS-RTL-WIFI"
+          codesign --verify --strict "${CHECK}/macOS-RTL-WIFI.kext"
+          test -d "${CHECK}/RTLWiFiBar.app"
+          test -s "${CHECK}/RTLWiFiBar.app/Contents/MacOS/RTLWiFiBar"
+          codesign --verify --strict "${CHECK}/RTLWiFiBar.app" || \
+            echo "::warning::RTLWiFiBar.app has no valid (ad-hoc) signature after the zip roundtrip"
+          test -s "${CHECK}/Wireless USB macOS-RTL-WIFI.pkg"
+          test -x "${CHECK}/Install_RealMac.command"
+          test -s "${CHECK}/Support Donate.html"
+          test -s "${CHECK}/THIRD-PARTY-NOTICES.md"
+          test -s "${CHECK}/LICENSE-GPL-2.0.txt"
+          grep -q "leblond1111@gmail.com" "${CHECK}/Support Donate.html"
+          echo "Release.zip verified:"
+          unzip -l "${RELEASE}/Release.zip" | sed -n '1,20p'
+          shasum -a 256 "${RELEASE}/Release.zip"
+
+      - name: Upload build log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: create-build-log
+          path: ${{ runner.temp }}/create-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload Release.zip as workflow artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: macOS-RTL-WIFI-release-assets
+          path: ${{ runner.temp }}/release/Release.zip
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish the release
+        # Only the default branch may publish; other branches still build and
+        # upload the workflow artifact above.
+        if: ${{ github.ref_name == github.event.repository.default_branch }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release"
+          ASSETS=("Release.zip")
+          for asset in "${ASSETS[@]}"; do
+            [[ -e "$asset" ]] || {
+              echo "Missing release asset: $asset" >&2
+              exit 1
+            }
+          done
+          KEXT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "${GITHUB_WORKSPACE}/Build/Release/macOS-RTL-WIFI.kext/Contents/Info.plist" \
+            2>/dev/null || printf '1.0.1')"
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+            "${GITHUB_WORKSPACE}/Build/Release/RTLWiFiBar.app/Contents/Info.plist" \
+            2>/dev/null || printf '?')"
+          # The release tag and title follow the kext version, so nothing has
+          # to be edited here for a new version. An app-only change keeps the
+          # same tag: the release is rebuilt with the new assets.
+          TAG="${KEXT_VER}"
+          TITLE="macOS-RTL-WIFI ${KEXT_VER} (app ${APP_VER})"
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          Automated release build of **macOS-RTL-WIFI** produced by GitHub
+          Actions from this source tree.
+
+          - **Kext:** macOS-RTL-WIFI ${KEXT_VER} - x86_64 (Intel), ad-hoc signed,
+            bundle id com.rtlwifi.macos.driver
+          - **Menu bar app:** RTLWiFiBar ${APP_VER} - choose the network and enter the
+            router password; the UI follows the macOS language (16 languages)
+          - **Full installer:** Wireless USB macOS-RTL-WIFI.pkg - delivers the
+            kext to the EFI partition for OpenCore and Clover, with RTLWiFiBar
+            and its launch agent
+          - **Support Donate.html** - PayPal donation page
+
+          ### Downloads
+            - **Release.zip** - Everything in one download:
+            - macOS-RTL-WIFI.kext - the driver (inject via OpenCore or Clover)
+            - RTLWiFiBar.app - the menu bar app (already included in the pkg)
+            - Wireless USB macOS-RTL-WIFI.pkg - recommended full installer
+              (OpenCore + Clover delivery to the EFI partition, RTLWiFiBar
+              and launch agent)
+            - Install_RealMac.command - installer for real Intel Macs booted
+              without OpenCore or Clover (kext to /Library/Extensions, app and
+              launch agent); it stops on an OpenCore or Clover machine
+            - Support Donate.html - PayPal donation page
+            - THIRD-PARTY-NOTICES.md, LICENSE-GPL-2.0.txt - license notices
+
+          ### Compatibility and scope
+          - Intel Macs; developed and tested on macOS Ventura and macOS Tahoe
+          - Station mode, WPA2-Personal
+          - Realtek USB adapters (RTL8188EU, RTL8192CU/EU, RTL8723BU, RTL8821AU,
+            RTL8821CU, RTL8822BU ...) - see DONGLES.md for the adapters tested
+            so far and KNOWN-ISSUES.md for open problems (for example DHCP on
+            RTL8188EU adapters: a manual IP address works)
+
+          ### First install notes
+          - The kext bundle id is com.rtlwifi.macos.driver; on the very first
+            load macOS asks for approval in System Settings > Privacy & Security,
+            then restart.
+          - The installer choice "Uninstall Utility" removes the driver from
+            the ESP and from the OpenCore config.plist.
+
+          This CI build proves compilation and bundle validation, not operation
+          on every adapter or macOS configuration. See the README for
+          installation guidance and limitations.
+          EOF
+          sed -i '' -e 's/^          //' "${RUNNER_TEMP}/release-notes.md"
+          # Keep only one release: delete every previous release and its tag
+          OLD="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
+            --json tagName --jq '.[].tagName')"
+          for T in $OLD; do
+            gh release delete "$T" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY"
+            echo "Deleted release $T"
+          done
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md"

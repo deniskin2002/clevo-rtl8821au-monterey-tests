@@ -15,8 +15,8 @@ WORK=$(mktemp -d "$BASE/Builds/iperf3-XXXXXX")
 /usr/bin/tar -xzf iperf-3.22.1.tar.gz -C "$WORK"
 cd "$WORK/iperf-3.22.1"
 # TCP/UDP LAN tests need no OpenSSL, authentication or extra libraries.
-CC=$(/usr/bin/xcrun -f clang) CFLAGS='-arch x86_64 -mmacosx-version-min=12.0 -O2' LDFLAGS='-arch x86_64 -mmacosx-version-min=12.0' ./configure --disable-shared --enable-static --without-openssl > "$WORK/configure.log" 2>&1
-/usr/bin/make -j2 > "$WORK/make.log" 2>&1
+CC=$(/usr/bin/xcrun -f clang) CFLAGS='-arch x86_64 -mmacosx-version-min=12.0 -O2' LDFLAGS='-arch x86_64 -mmacosx-version-min=12.0' ./configure --disable-shared --enable-static --without-openssl > "$WORK/configure.log" 2>&1 || { tail -n 50 "$WORK/configure.log"; exit 1; }
+/usr/bin/make -j2 > "$WORK/make.log" 2>&1 || { tail -n 50 "$WORK/make.log"; exit 1; }
 BIN="$WORK/iperf-3.22.1/src/iperf3"
 [[ -s "$BIN" ]] || exit 1
 /usr/bin/lipo -archs "$BIN" | /usr/bin/grep -qx x86_64

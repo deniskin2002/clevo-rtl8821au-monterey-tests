@@ -11,7 +11,7 @@ on:
       build_iperf:
         description: Also build offline Intel iperf3
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 jobs:
@@ -25,10 +25,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Build kext only, with SDK already on runner
+        id: kext
         shell: bash
         run: bash Build-Variant.command "$VARIANT" < /dev/null
       - name: Build LAN test utility
         if: ${{ inputs.build_iperf }}
+        continue-on-error: true
         shell: bash
         run: bash Build-iperf3.command < /dev/null
       - name: Stage binaries, logs, licenses and source identity
